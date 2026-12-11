@@ -103,11 +103,16 @@ pub fn write_password_pin(
 }
 
 fn write_pin_unlocked(data_dir: &str, pin: &AuthPin) -> Result<()> {
+    let body = serde_json::to_string(pin).context("serializing the auth pin")?;
+    write_private(data_dir, PIN_FILE, &body)
+}
+
+/// A file on the volume, replaced atomically and owner-only readable.
+pub(crate) fn write_private(data_dir: &str, name: &str, body: &str) -> Result<()> {
     use std::io::Write;
 
-    let path = pin_path(data_dir);
+    let path = Path::new(data_dir).join(name);
     let tmp = path.with_extension("tmp");
-    let body = serde_json::to_string(pin).context("serializing the auth pin")?;
     let mut file = open_private(&tmp)?;
     file.write_all(body.as_bytes())
         .with_context(|| format!("writing {}", tmp.display()))?;
@@ -354,9 +359,12 @@ pub async fn resolver(
 }
 
 /// Peer operations must use the same live credential as the local pool.
+/// A member that missed a rotation presents the password the set proved it
+/// runs with (see rotated_password).
 pub fn active_password(config: &crate::config::Config) -> String {
-    read_pin(&config.data_dir)
-        .map(|p| p.password)
+    let pin = read_pin(&config.data_dir).map(|p| p.password);
+    crate::rotated_password::adopted_over_pin(pin.as_deref())
+        .or(pin)
         .unwrap_or_else(|| config.mongo_root_password.clone())
 }
 
