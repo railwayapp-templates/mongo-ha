@@ -103,11 +103,16 @@ pub fn write_password_pin(
 }
 
 fn write_pin_unlocked(data_dir: &str, pin: &AuthPin) -> Result<()> {
+    let body = serde_json::to_string(pin).context("serializing the auth pin")?;
+    write_private(data_dir, PIN_FILE, &body)
+}
+
+/// A file on the volume, replaced atomically and owner-only readable.
+pub(crate) fn write_private(data_dir: &str, name: &str, body: &str) -> Result<()> {
     use std::io::Write;
 
-    let path = pin_path(data_dir);
+    let path = Path::new(data_dir).join(name);
     let tmp = path.with_extension("tmp");
-    let body = serde_json::to_string(pin).context("serializing the auth pin")?;
     let mut file = open_private(&tmp)?;
     file.write_all(body.as_bytes())
         .with_context(|| format!("writing {}", tmp.display()))?;

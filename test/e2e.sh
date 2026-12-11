@@ -989,12 +989,40 @@ root_login_ok() {
     --eval 'print(db.runCommand({ping: 1}).ok)' 2>/dev/null | tr -d '[:space:]' | grep -qx 1
 }
 
-# run_returning_member_case <pruned|kept|peers-paused>
-#   pruned:       away past the prune dwell; the primary removes it from the
-#                 config, and it has to re-add itself.
-#   kept:         still in the config when it comes back.
-#   peers-paused: still in the config, and no peer answers when it boots;
-#                 they come back a minute later.
+# signal_mongod <container> <STOP|CONT> — freezes or thaws mongod under its
+# wrapper: a mongod that is up and answers nothing (startup recovery).
+signal_mongod() {
+  docker exec "$1" sh -c 'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = mongod ] && kill -'"$2"' "${p#/proc/}"; done; true'
+}
+
+keyfile_digest() { docker exec "$1" sha256sum /run/mongo-ha/keyfile 2>/dev/null | cut -d' ' -f1; }
+
+# rotated_member_gap <member> <keyfile digest before> <via> <old> <new> —
+# why the member is not fully on the rotated credentials; nothing when it is.
+# The preflight holds a member to the keyfile coupled with the password.
+rotated_member_gap() {
+  local n="$1" code
+  [ "$(keyfile_digest "$n")" != "$2" ] || { echo "$n (retired keyfile)"; return; }
+  ! root_login_ok "$3" "$n" "$4" || { echo "$n (accepts the previous password)"; return; }
+  code="$(rotate_call "$n" preflight "$5" "$5" "$5")"
+  [ "$code" = "200" ] || echo "$n (preflight answered $code)"
+}
+
+# run_returning_member_case <pruned|kept|peers-paused|peers-restart|mongod-frozen>
+#   pruned:        away past the prune dwell; the primary removes it from the
+#                  config, and it has to re-add itself.
+#   kept:          still in the config when it comes back.
+#   peers-paused:  still in the config, and no peer answers when it boots;
+#                  they come back a minute later.
+#   peers-restart: as peers-paused, and the members that rotated restart in
+#                  place when they come back. They boot with the previous
+#                  password still in their variables while the returned
+#                  member still runs on the previous credentials: nobody may
+#                  take the keyfile the rotation retired.
+#   mongod-frozen: as peers-paused, and the returned member's mongod answers
+#                  nothing while the set proves the new password to it. The
+#                  restart onto the set's keyfile has to happen once mongod
+#                  answers again.
 run_returning_member_case() {
   local mode="$1"
   local real_root="$ROOT_PW" old="$ROOT_PW" new="rotated-while-away"
@@ -1007,6 +1035,11 @@ run_returning_member_case() {
   done
   wait_until 300 "3 healthy" set_is_fully_online mongo-1.invalid \
     || { bad "no set"; NODE_SUFFIX=".invalid" teardown_trio; return; }
+  # The member that goes away must leave the previous credentials pinned on
+  # its volume, and the pin is written up to half a minute after the boot.
+  wait_until 120 "every member pinned its credentials" \
+    bash -c 'for n in 1 2 3; do docker exec mongo-$n.invalid grep -q "\"keyfile\":\"" /data/db/.railway-mongo-auth-pin || exit 1; done' \
+    || { bad "a member never pinned its credentials"; NODE_SUFFIX=".invalid" teardown_trio; return; }
 
   local all=(mongo-1.invalid mongo-2.invalid mongo-3.invalid) primary away stay reachable=()
   primary="$(current_primary mongo-2.invalid "${all[@]}")"
@@ -1015,6 +1048,8 @@ run_returning_member_case() {
   stay="${reachable[0]}"
   mongo "$primary" 'db.getSiblingDB("t").kv.insertOne({_id: 30, v: "before"}, {writeConcern: {w: "majority"}})' >/dev/null
 
+  local keyfile_before
+  keyfile_before="$(keyfile_digest "$stay")"
   log "removing $away's container (its volume stays); rotating on ${reachable[*]}"
   docker rm -f "$away" >/dev/null
   if [ "$mode" = "pruned" ]; then
@@ -1040,13 +1075,28 @@ run_returning_member_case() {
   ok "rotated on ${reachable[*]} while $away was away"
   mongo "$primary" 'db.getSiblingDB("t").kv.insertOne({_id: 31, v: "while-away"}, {writeConcern: {w: "majority"}})' >/dev/null
 
-  [ "$mode" = "peers-paused" ] && docker pause "${reachable[@]}" >/dev/null
+  local peers_away=0
+  case "$mode" in peers-paused|peers-restart|mongod-frozen) peers_away=1 ;; esac
+  [ "$peers_away" = 1 ] && docker pause "${reachable[@]}" >/dev/null
   log "starting $away with the new password variables"
   start_invalid_node "$(echo "$away" | sed -E 's/^mongo-([0-9]+).*/\1/')" -e MONGO_INITDB_ROOT_PASSWORD="$new" -e RS_KEY="$new" -e MEMBER_PRUNE_DWELL_SECONDS="$dwell"
-  if [ "$mode" = "peers-paused" ]; then
+  if [ "$peers_away" = 1 ]; then
     sleep 60
+    [ "$mode" = "mongod-frozen" ] && signal_mongod "$away" STOP
     docker unpause "${reachable[@]}" >/dev/null
     log "peers back"
+    if [ "$mode" = "peers-restart" ]; then
+      docker restart "${reachable[@]}" >/dev/null
+      log "${reachable[*]} restarted in place (previous password still in their variables)"
+    fi
+    if [ "$mode" = "mongod-frozen" ]; then
+      wait_until 120 "the set proves the new password to $away" \
+        node_logged "$away" "restarting mongod on the set's keyfile" \
+        || { bad "$away never asked for the restart"; ROOT_PW="$real_root"; NODE_SUFFIX=".invalid" teardown_trio; return; }
+      sleep 30
+      signal_mongod "$away" CONT
+      log "$away's mongod answers again"
+    fi
   fi
 
   if ! wait_until 300 "$away back (3 healthy and voting)" set_is_fully_online "$stay"; then
@@ -1067,9 +1117,21 @@ run_returning_member_case() {
     bash -c "[ \"\$(docker exec $away cat /data/db/.railway-mongo-auth-pin 2>/dev/null | grep -o '\"password\":\"[^\"]*\"')\" = '\"password\":\"$new\"' ]" \
     && ok "$away pins the new password" \
     || bad "$away's pin is not the new password"
-  [ "$(rotate_call "$away" preflight "$new" "$new" "$new")" = "200" ] \
-    && ok "$away answers a later rotation's preflight" \
-    || bad "$away refuses a later rotation's preflight"
+  # Nobody may be left on the retired keyfile or the previous password. The
+  # returned member restarted mongod, so an election may still be running.
+  local behind gap deadline=$((SECONDS + 120))
+  while :; do
+    behind=""
+    for n in "${all[@]}"; do
+      gap="$(rotated_member_gap "$n" "$keyfile_before" "$stay" "$old" "$new")"
+      behind+="${gap:+$gap }"
+    done
+    if [ -z "$behind" ] || [ "$SECONDS" -ge "$deadline" ]; then break; fi
+    sleep 5
+  done
+  [ -z "$behind" ] \
+    && ok "every member is on the rotated keyfile and answers a later rotation's preflight" \
+    || bad "not on the rotated credentials: $behind"
   ROOT_PW="$real_root"
   NODE_SUFFIX=".invalid" teardown_trio
 }
@@ -1087,6 +1149,16 @@ t_pruned_member_adopts_rotated_password() {
 t_returning_member_adopts_rotated_password_after_peers_return() {
   log "t_returning_member_adopts_rotated_password_after_peers_return (no peer answers at boot)"
   run_returning_member_case peers-paused
+}
+
+t_returning_member_does_not_bring_back_the_retired_keyfile() {
+  log "t_returning_member_does_not_bring_back_the_retired_keyfile (rotated members restart in place)"
+  run_returning_member_case peers-restart
+}
+
+t_returning_member_restarts_once_mongod_answers() {
+  log "t_returning_member_restarts_once_mongod_answers (mongod silent while the set proves the password)"
+  run_returning_member_case mongod-frozen
 }
 
 t_paused_member_is_not_pruned() {
@@ -1897,6 +1969,8 @@ ALL_TESTS=(
   t_returning_member_adopts_rotated_password
   t_pruned_member_adopts_rotated_password
   t_returning_member_adopts_rotated_password_after_peers_return
+  t_returning_member_does_not_bring_back_the_retired_keyfile
+  t_returning_member_restarts_once_mongod_answers
   t_revert_to_standalone_and_reconvert
   t_revert_after_crash_preserves_unflushed_writes
   t_standalone_boot_completes_fcv

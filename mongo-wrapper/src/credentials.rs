@@ -211,6 +211,13 @@ async fn apply(state: &AppState, request: Rotation) -> anyhow::Result<Value> {
                 "new password not replicated"
             );
             state.mongo.swap_password(&request.new_password).await;
+            // Before the pin moves: from here on, the password in this
+            // deployment's variable is the one the set left.
+            crate::rotated_password::note_rotation(
+                &state.config.data_dir,
+                &state.config.mongo_root_password,
+                &request.new_password,
+            )?;
             crate::auth_pin::write_password_pin(
                 &state.config.data_dir,
                 &request.new_password,
@@ -374,7 +381,15 @@ pub async fn reconcile_keyfile_at_boot(config: &crate::config::Config) -> anyhow
     if pending.is_none() && pin.password == config.mongo_root_password {
         return Ok(());
     }
-    let mut candidates = vec![config.mongo_root_password.clone(), pin.password.clone()];
+    // The variable is proof of a rotation this member missed, unless the
+    // member itself rotated away from it: then only a member that also
+    // missed that rotation still accepts it, and its keyfile is the retired
+    // one.
+    let mut candidates = vec![pin.password.clone()];
+    if !crate::rotated_password::variable_is_retired(&config.data_dir, &config.mongo_root_password)
+    {
+        candidates.insert(0, config.mongo_root_password.clone());
+    }
     if let Some(request) = &pending {
         candidates.insert(0, request.current_password.clone());
         candidates.insert(0, request.new_password.clone());
