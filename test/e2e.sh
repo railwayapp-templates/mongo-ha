@@ -1213,6 +1213,13 @@ revert_and_reconvert() {
       || { bad "root could not reclaim primary before the revert"; return 1; }
   fi
 
+  # The revert of a set member that proved its password: its pin carries the
+  # keyfile. A root stopped before that leaves no pin at all, and the
+  # standalone boot's write-back then has no keyfile to retire.
+  wait_until 90 "root pinned its keyfile before the revert" \
+    bash -c 'docker exec mongo-1 grep -q "\"keyfile\":\"" /data/db/.railway-mongo-auth-pin' \
+    || { bad "the root never pinned a keyfile as a set member"; return 1; }
+
   # A collection created for the occasion, so it postdates the last checkpoint.
   mongo mongo-1 'db.getSiblingDB("t").revert.insertOne({_id: 9, v: "before-revert"}, {writeConcern: {w: "majority"}})' | grep -q acknowledged \
     || { bad "pre-revert write was not acknowledged"; return 1; }
@@ -1617,6 +1624,95 @@ t_stock_start_command_runs_through_wrapper() {
   docker rm -f stock-1 >/dev/null 2>&1; docker volume rm mongo-ha-e2e-vol-stock-1 >/dev/null 2>&1
 }
 
+# "No known root password works" is a verdict, so the wrapper says it only
+# once the final server refused every password it holds. Two boots used to
+# say it about a healthy database: the first one (the probe waits for a
+# server and is answered by docker-entrypoint's init server, which has no
+# user yet) and the one after a regenerated password (the platform changes
+# the user over TCP and redeploys with the new variable, while the pin still
+# holds the previous password). Standalone, the stock start command: the
+# shape Railway's `mongo` template runs.
+alarm_node_run() {
+  # Stopped the way a redeploy stops it: a kill could lose the password
+  # change the scenario made a moment earlier.
+  docker stop -t 60 alarm-1 >/dev/null 2>&1
+  docker rm -f alarm-1 >/dev/null 2>&1
+  docker run -d --label "$LABEL" --restart unless-stopped \
+    --name alarm-1 --hostname alarm-1 \
+    --network "$NET" --network-alias alarm-1 \
+    -v "mongo-ha-e2e-vol-alarm-1:/data/db" \
+    -e MONGO_INITDB_ROOT_USERNAME="$ROOT_USER" \
+    -e MONGO_INITDB_ROOT_PASSWORD="$1" \
+    -e RAILWAY_PRIVATE_DOMAIN=alarm-1 \
+    -e RAILWAY_ENVIRONMENT_ID="e2e-env" \
+    -e RAILWAY_VOLUME_MOUNT_PATH="/data/db" \
+    --entrypoint docker-entrypoint.sh \
+    "$IMAGE" mongod --ipv6 --bind_ip ::,0.0.0.0 --setParameter diagnosticDataCollectionEnabled=false >/dev/null
+}
+alarm_node_pin_is() {
+  docker exec alarm-1 cat /data/db/.railway-mongo-auth-pin 2>/dev/null | grep -qF "\"password\":\"$1\""
+}
+alarm_node_login() {
+  docker exec alarm-1 mongosh --quiet \
+    "mongodb://$ROOT_USER:$1@127.0.0.1:27017/admin?directConnection=true&authSource=admin" \
+    --eval 'db.runCommand({ ping: 1 }).ok' 2>/dev/null | grep -qx 1
+}
+# alarm_node_set_password <current> <new> — what a regeneration does to the user.
+alarm_node_set_password() {
+  docker exec alarm-1 mongosh --quiet \
+    "mongodb://$ROOT_USER:$1@127.0.0.1:27017/admin?directConnection=true&authSource=admin" \
+    --eval "db.getSiblingDB('admin').updateUser('$ROOT_USER', { pwd: '$2' }, { w: 1, j: true }).ok" 2>/dev/null | grep -qx 1
+}
+t_credential_alarm_waits_for_a_verdict() {
+  log "t_credential_alarm_waits_for_a_verdict"
+  local alarm="No known root password works" drift="doesn't match the database's"
+  docker rm -f alarm-1 >/dev/null 2>&1; docker volume rm mongo-ha-e2e-vol-alarm-1 >/dev/null 2>&1
+  docker volume create --label "$LABEL" mongo-ha-e2e-vol-alarm-1 >/dev/null
+
+  # First boot of a fresh volume.
+  alarm_node_run "$ROOT_PW"
+  wait_until 120 "pin written on the first boot" alarm_node_pin_is "$ROOT_PW" \
+    || { bad "credential pin never written on the first boot"; return; }
+  node_logged alarm-1 "$alarm" \
+    && bad "first boot reported '$alarm' about a database it had just created" \
+    || ok "first boot: pin written, no credential alarm"
+
+  # A regenerated password: the user changes, then the service redeploys
+  # with the new variable. The pin on the volume still holds the old one.
+  alarm_node_set_password "$ROOT_PW" "regenerated-pw" || { bad "could not change the root password"; return; }
+  alarm_node_run "regenerated-pw"
+  wait_until 120 "pin follows the regenerated password" alarm_node_pin_is "regenerated-pw" \
+    || { bad "pin did not adopt the regenerated password"; return; }
+  if node_logged alarm-1 "$alarm" || node_logged alarm-1 "$drift"; then
+    bad "the boot after a regenerated password reported a credential problem"
+  else
+    ok "after a regenerated password: adopted, no credential alarm"
+  fi
+
+  # A hand edit of the variable is still the ordinary drift, said once, and
+  # the database's password stays in force.
+  alarm_node_run "edited-pw"
+  wait_until 120 "drift reported for an edited variable" node_logged alarm-1 "$drift" \
+    || { bad "an edited variable was not reported as drift"; return; }
+  wait_until 120 "the database's password still opens it" alarm_node_login "regenerated-pw" \
+    || { bad "the database's password stopped working after a variable edit"; return; }
+  if ! node_logged alarm-1 "$alarm" && alarm_node_pin_is "regenerated-pw"; then
+    ok "edited variable: reported as drift, pin unchanged, no 'no known password' alarm"
+  else
+    bad "edited variable: wrong report or the pin moved"
+  fi
+
+  # The real case: the user's password changes where the wrapper cannot see
+  # it. The pin and the variable are both refused, and now it must say so.
+  alarm_node_set_password "regenerated-pw" "set-elsewhere-pw" || { bad "could not change the root password out of band"; return; }
+  docker restart -t 60 alarm-1 >/dev/null
+  wait_until 120 "alarm once nothing the wrapper holds works" node_logged alarm-1 "$alarm" \
+    && ok "pin and variable both refused: '$alarm' reported" \
+    || bad "no alarm although every password the wrapper holds is refused"
+
+  docker rm -f alarm-1 >/dev/null 2>&1; docker volume rm mongo-ha-e2e-vol-alarm-1 >/dev/null 2>&1
+}
+
 # In a set the primary raises FCV — and keeps doing so for the life of the
 # process, so a set that ends up lagging (its primary redeployed last, or an
 # operator lowered it) is completed by the running primary without a
@@ -1975,6 +2071,7 @@ ALL_TESTS=(
   t_revert_after_crash_preserves_unflushed_writes
   t_standalone_boot_completes_fcv
   t_stock_start_command_runs_through_wrapper
+  t_credential_alarm_waits_for_a_verdict
   t_password_variable_edit_does_not_rotate
   t_fresh_member_adopts_live_keyfile
   t_missing_rs_key_refuses_boot

@@ -102,6 +102,27 @@ pub fn write_password_pin(
     )
 }
 
+/// The resolver's write-back of the credentials this boot proved. A set
+/// member's goes through `write_password_pin`, so a keyfile a coordinated
+/// rotation pinned meanwhile survives it. A standalone boot resolved no
+/// keyfile (`resolve_boot_credentials`) and no rotation can pin one under
+/// it: the pin is written as resolved, which drops the keyfile left by the
+/// volume's set-member life. Keeping it there would send every later boot of
+/// a reverted volume through the oplog replay again
+/// (standalone_recovery::replay_needed).
+fn write_proven_pin(data_dir: &str, password: &str, boot_keyfile: &Option<String>) -> Result<()> {
+    match boot_keyfile {
+        Some(_) => write_password_pin(data_dir, password, boot_keyfile.clone()),
+        None => write_pin(
+            data_dir,
+            &AuthPin {
+                password: password.into(),
+                keyfile: None,
+            },
+        ),
+    }
+}
+
 fn write_pin_unlocked(data_dir: &str, pin: &AuthPin) -> Result<()> {
     let body = serde_json::to_string(pin).context("serializing the auth pin")?;
     write_private(data_dir, PIN_FILE, &body)
@@ -151,9 +172,13 @@ pub struct BootCredentials {
     pub password: String,
     /// None in standalone mode (no RS_KEY, nothing to derive from).
     pub keyfile: Option<String>,
-    /// True when the environment disagrees with the pin on either value —
-    /// the caller logs and reports it.
+    /// True when the environment disagrees with the pin on either value.
     pub env_drifted: bool,
+    /// True when it is the keyfile that disagrees. Nothing re-judges a
+    /// keyfile after boot, so the caller warns about this one itself; a
+    /// password that disagrees is judged by the resolver against the live
+    /// server before anything is said (it may simply have been regenerated).
+    pub keyfile_drifted: bool,
 }
 
 /// Resolve the credentials for this boot.
@@ -198,6 +223,7 @@ pub fn resolve_boot_credentials(
             );
             BootCredentials {
                 env_drifted: pin.password != env_password || keyfile_drifted,
+                keyfile_drifted,
                 password: pin.password.clone(),
                 keyfile,
             }
@@ -206,6 +232,7 @@ pub fn resolve_boot_credentials(
             password: env_password.to_string(),
             keyfile: live_set_keyfile.map(str::to_string).or(env_keyfile),
             env_drifted: false,
+            keyfile_drifted: false,
         },
     }
 }
@@ -225,6 +252,11 @@ const RESOLVE_INTERVAL: Duration = Duration::from_secs(30);
 ///    updated the variable: the pool swaps to it and the pin adopts it.
 ///    `AccessDenied` is the ordinary "variable edited, user not rotated"
 ///    drift: warned once, and the pinned password stays in force.
+/// 3. Nothing is reported before both answers are in (see `alarm_for`): a
+///    regenerated password reaches this node as a new variable while the pin
+///    still holds the previous one, so a refused pin alone is not a finding.
+///    A refusal that came from the init server is not an answer at all (see
+///    `verdict_of`).
 ///
 /// Returns once the pin is proven and nothing disagrees — an edit made after
 /// that reaches a NEW process (the redeploy), which starts its own resolver.
@@ -246,6 +278,63 @@ fn init_server_running() -> bool {
 
 /// How often the resolver looks again while the init server is still up.
 const INIT_SERVER_POLL: Duration = Duration::from_secs(2);
+
+/// What one probe says about one password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Works,
+    Refused,
+    /// mongod could not judge it: not up yet, or the answer came from the
+    /// init server.
+    Unknown,
+}
+
+/// Read a probe's answer, given whether the init server is up once the
+/// answer is in. The check at the top of the resolver's loop is not enough
+/// on its own: a probe started before the init server exists waits for a
+/// server to appear (server selection) and is answered by the init server
+/// when it does, which refuses every password because the root user is not
+/// created yet. The init server outlives that answer (it still has the user
+/// to create and its shutdown to run), so its pid file is still there.
+fn verdict_of(probe: PasswordProbe, init_server_running: bool) -> Verdict {
+    match probe {
+        PasswordProbe::Works => Verdict::Works,
+        PasswordProbe::AccessDenied if init_server_running => {
+            debug!("the refusal came from docker-entrypoint's init server; not a verdict");
+            Verdict::Unknown
+        }
+        PasswordProbe::AccessDenied => Verdict::Refused,
+        PasswordProbe::NotReady(reason) => {
+            debug!(%reason, "mongod cannot judge the password yet");
+            Verdict::Unknown
+        }
+    }
+}
+
+/// What a round of probing gives the operator to act on.
+#[derive(Debug, PartialEq, Eq)]
+enum Alarm {
+    None,
+    /// The password this node runs on is refused and the environment holds
+    /// no other that works.
+    NoKnownPassword,
+    /// The environment's password is refused; the active one stays in force.
+    EnvironmentDrift,
+}
+
+/// `active` is the verdict on the password this node runs on (the pin's, or
+/// the environment's on a fresh volume); `env` the verdict on the
+/// environment's password when it is a different string.
+fn alarm_for(active: Verdict, env: Option<Verdict>) -> Alarm {
+    match (active, env) {
+        (Verdict::Refused, None | Some(Verdict::Refused)) => Alarm::NoKnownPassword,
+        // Refused, but the environment's password works (it is adopted) or
+        // is still to be judged: no finding yet.
+        (Verdict::Refused, Some(_)) => Alarm::None,
+        (_, Some(Verdict::Refused)) => Alarm::EnvironmentDrift,
+        _ => Alarm::None,
+    }
+}
 
 pub async fn resolver(
     data_dir: String,
@@ -277,81 +366,88 @@ pub async fn resolver(
                 proven = false;
             }
         }
-        if !proven {
-            match mongo.probe_local_password(&active).await {
-                PasswordProbe::Works => {
-                    proven = true;
-                    let pin = AuthPin {
-                        password: active.clone(),
-                        keyfile: boot.keyfile.clone(),
-                    };
-                    if read_pin(&data_dir).as_ref() != Some(&pin) {
-                        match write_password_pin(&data_dir, &pin.password, pin.keyfile) {
-                            Ok(()) => info!("credential pin written"),
-                            Err(e) => {
-                                error!(error = %format!("{e:#}"), "could not write the credential pin")
-                            }
-                        }
+        let active_verdict = if proven {
+            Verdict::Works
+        } else {
+            verdict_of(
+                mongo.probe_local_password(&active).await,
+                init_server_running(),
+            )
+        };
+        if !proven && active_verdict == Verdict::Works {
+            proven = true;
+            let pin = AuthPin {
+                password: active.clone(),
+                keyfile: boot.keyfile.clone(),
+            };
+            if read_pin(&data_dir).as_ref() != Some(&pin) {
+                match write_proven_pin(&data_dir, &pin.password, &pin.keyfile) {
+                    Ok(()) => info!("credential pin written"),
+                    Err(e) => {
+                        error!(error = %format!("{e:#}"), "could not write the credential pin")
                     }
-                }
-                PasswordProbe::AccessDenied => {
-                    // The pinned password no longer works and the
-                    // environment's is the same string: nothing left to try.
-                    // Loud, and keep probing — a proper rotation shows up as
-                    // the environment probe below succeeding.
-                    if !drift_reported {
-                        drift_reported = true;
-                        let error = "No known root password works. Regenerate the password from the database's Credentials tab."
-                            .to_string();
-                        error!("{error}");
-                        telemetry.send(TelemetryEvent::ComponentError {
-                            component: "mongo-wrapper".to_string(),
-                            error,
-                            context: "credential-pin".to_string(),
-                        });
-                    }
-                }
-                PasswordProbe::NotReady(reason) => {
-                    debug!(%reason, "mongod cannot judge the active password yet")
                 }
             }
         }
 
-        if env_password != active {
-            match mongo.probe_local_password(&env_password).await {
-                PasswordProbe::Works => {
-                    info!("MONGO_INITDB_ROOT_PASSWORD authenticates: the stored user was rotated; adopting it");
-                    mongo.swap_password(&env_password).await;
-                    active = env_password.clone();
-                    proven = true;
-                    drift_reported = false;
-                    let pin = AuthPin {
-                        password: active.clone(),
-                        keyfile: boot.keyfile.clone(),
-                    };
-                    if let Err(e) = write_password_pin(&data_dir, &pin.password, pin.keyfile) {
-                        error!(error = %format!("{e:#}"), "could not update the credential pin");
-                    }
-                }
-                PasswordProbe::AccessDenied => {
-                    if !drift_reported {
-                        drift_reported = true;
-                        let error = "The current password in MONGO_INITDB_ROOT_PASSWORD doesn't match the database's. This node keeps using the database's current password. Regenerate the password from the database's Credentials tab."
-                            .to_string();
-                        warn!("{error}");
-                        telemetry.send(TelemetryEvent::ComponentError {
-                            component: "mongo-wrapper".to_string(),
-                            error,
-                            context: "credential-drift".to_string(),
-                        });
-                    }
-                }
-                PasswordProbe::NotReady(reason) => {
-                    debug!(%reason, "mongod cannot judge the environment password yet")
-                }
+        let env_verdict = if env_password != active {
+            Some(verdict_of(
+                mongo.probe_local_password(&env_password).await,
+                init_server_running(),
+            ))
+        } else {
+            None
+        };
+        if env_verdict == Some(Verdict::Works) {
+            info!("MONGO_INITDB_ROOT_PASSWORD authenticates: the stored user was rotated; adopting it");
+            mongo.swap_password(&env_password).await;
+            active = env_password.clone();
+            proven = true;
+            drift_reported = false;
+            let pin = AuthPin {
+                password: active.clone(),
+                keyfile: boot.keyfile.clone(),
+            };
+            if let Err(e) = write_proven_pin(&data_dir, &pin.password, &pin.keyfile) {
+                error!(error = %format!("{e:#}"), "could not update the credential pin");
             }
-        } else if proven {
+        } else if !drift_reported {
+            // Loud once, and keep probing: a proper rotation shows up as the
+            // environment's password authenticating on a later round.
+            match alarm_for(active_verdict, env_verdict) {
+                Alarm::NoKnownPassword => {
+                    drift_reported = true;
+                    let error = "No known root password works. Regenerate the password from the database's Credentials tab."
+                        .to_string();
+                    error!("{error}");
+                    telemetry.send(TelemetryEvent::ComponentError {
+                        component: "mongo-wrapper".to_string(),
+                        error,
+                        context: "credential-pin".to_string(),
+                    });
+                }
+                Alarm::EnvironmentDrift => {
+                    drift_reported = true;
+                    let error = "The current password in MONGO_INITDB_ROOT_PASSWORD doesn't match the database's. This node keeps using the database's current password. Regenerate the password from the database's Credentials tab."
+                        .to_string();
+                    warn!("{error}");
+                    telemetry.send(TelemetryEvent::ComponentError {
+                        component: "mongo-wrapper".to_string(),
+                        error,
+                        context: "credential-drift".to_string(),
+                    });
+                }
+                Alarm::None => {}
+            }
+        }
+
+        if proven && env_password == active {
             return;
+        }
+        // A round that ran into the init server learned nothing: look again
+        // as soon as it is gone, not a whole interval later.
+        if init_server_running() {
+            continue;
         }
 
         tokio::time::sleep(RESOLVE_INTERVAL).await;
@@ -390,6 +486,52 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_refusal_from_the_init_server_is_not_a_verdict() {
+        // The probe that waited for a server and got the init server: the
+        // pid file is there when the refusal comes back.
+        assert_eq!(
+            verdict_of(PasswordProbe::AccessDenied, true),
+            Verdict::Unknown
+        );
+        // The same refusal from the final server counts.
+        assert_eq!(
+            verdict_of(PasswordProbe::AccessDenied, false),
+            Verdict::Refused
+        );
+        // The init server accepts the password once the entrypoint created
+        // the user with it; that proof is as good as the final server's.
+        assert_eq!(verdict_of(PasswordProbe::Works, true), Verdict::Works);
+        assert_eq!(verdict_of(PasswordProbe::Works, false), Verdict::Works);
+        assert_eq!(
+            verdict_of(PasswordProbe::NotReady("connection refused".into()), false),
+            Verdict::Unknown
+        );
+    }
+
+    #[test]
+    fn nothing_is_reported_until_both_passwords_were_judged() {
+        use Verdict::*;
+        // A regenerated password: the pin still holds the previous one and
+        // is refused, the environment's works and is adopted. No finding.
+        assert_eq!(alarm_for(Refused, Some(Works)), Alarm::None);
+        // The pin is refused and mongod has not judged the environment's
+        // password yet: wait for the next round instead of guessing.
+        assert_eq!(alarm_for(Refused, Some(Unknown)), Alarm::None);
+        // Refused, and the environment holds the same string: nothing left.
+        assert_eq!(alarm_for(Refused, None), Alarm::NoKnownPassword);
+        // Refused, and the environment's password is refused too.
+        assert_eq!(alarm_for(Refused, Some(Refused)), Alarm::NoKnownPassword);
+        // The ordinary drift: the variable was edited, the user was not.
+        assert_eq!(alarm_for(Works, Some(Refused)), Alarm::EnvironmentDrift);
+        assert_eq!(alarm_for(Unknown, Some(Refused)), Alarm::EnvironmentDrift);
+        // Nothing judged yet, or everything fine.
+        assert_eq!(alarm_for(Unknown, None), Alarm::None);
+        assert_eq!(alarm_for(Unknown, Some(Unknown)), Alarm::None);
+        assert_eq!(alarm_for(Works, None), Alarm::None);
+        assert_eq!(alarm_for(Works, Some(Unknown)), Alarm::None);
+    }
 
     #[test]
     fn no_pin_derives_from_the_environment() {
@@ -432,6 +574,22 @@ mod tests {
             "the keyfile never follows the environment"
         );
         assert!(drifted.env_drifted);
+        assert!(drifted.keyfile_drifted);
+    }
+
+    #[test]
+    fn a_regenerated_standalone_password_is_drift_the_resolver_judges() {
+        // Standalone: no keyfile, so the boot has nothing to warn about on
+        // its own; whether "new" is a regenerated password or a hand edit is
+        // for the resolver to find out against the server.
+        let pin = AuthPin {
+            password: "old".into(),
+            keyfile: None,
+        };
+        let c = resolve_boot_credentials(Some(&pin), "new", None, None);
+        assert_eq!(c.password, "old");
+        assert!(c.env_drifted);
+        assert!(!c.keyfile_drifted);
     }
 
     #[test]
@@ -483,6 +641,44 @@ mod tests {
             reconverted.keyfile.as_deref(),
             Some(derive_keyfile_content("key").as_str())
         );
+    }
+
+    #[test]
+    fn the_write_back_drops_a_pinned_keyfile_only_on_a_standalone_boot() {
+        let dir =
+            std::env::temp_dir().join(format!("mongo-auth-pin-proven-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let member = AuthPin {
+            password: "pw".into(),
+            keyfile: Some("K==".into()),
+        };
+
+        // A reverted volume: the standalone boot resolved no keyfile, and the
+        // pin on disk must end without one.
+        write_pin(d, &member).unwrap();
+        write_proven_pin(d, "pw", &None).unwrap();
+        assert_eq!(
+            read_pin(d),
+            Some(AuthPin {
+                password: "pw".into(),
+                keyfile: None,
+            })
+        );
+
+        // A set member: a keyfile pinned by a rotation after this process
+        // booted outlives the write-back of the boot's own.
+        write_pin(d, &member).unwrap();
+        write_proven_pin(d, "new", &Some("BOOT==".into())).unwrap();
+        assert_eq!(
+            read_pin(d),
+            Some(AuthPin {
+                password: "new".into(),
+                keyfile: Some("K==".into()),
+            })
+        );
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
