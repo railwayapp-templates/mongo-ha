@@ -149,13 +149,20 @@ async fn main() -> Result<()> {
             .flatten(),
         live_set_keyfile.as_deref(),
     );
-    if creds.env_drifted {
-        // Reported again, with the verdict, by the resolver once mongod
-        // answers; this is the boot-time heads-up.
+    if creds.keyfile_drifted {
+        // Nothing judges a keyfile again after boot, so this is the notice.
         warn!(
             "The current password in MONGO_INITDB_ROOT_PASSWORD or RS_KEY doesn't match the \
              database's. This node keeps using the database's current credentials. Regenerate \
              the password from the database's Credentials tab."
+        );
+    } else if creds.env_drifted {
+        // Not a finding yet: a regenerated password arrives exactly like
+        // this. The resolver probes both against mongod and reports only a
+        // refusal (see auth_pin::resolver).
+        info!(
+            "MONGO_INITDB_ROOT_PASSWORD differs from the password this volume last ran with; \
+             checking both against the database"
         );
     }
 
