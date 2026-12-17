@@ -102,6 +102,27 @@ pub fn write_password_pin(
     )
 }
 
+/// The resolver's write-back of the credentials this boot proved. A set
+/// member's goes through `write_password_pin`, so a keyfile a coordinated
+/// rotation pinned meanwhile survives it. A standalone boot resolved no
+/// keyfile (`resolve_boot_credentials`) and no rotation can pin one under
+/// it: the pin is written as resolved, which drops the keyfile left by the
+/// volume's set-member life. Keeping it there would send every later boot of
+/// a reverted volume through the oplog replay again
+/// (standalone_recovery::replay_needed).
+fn write_proven_pin(data_dir: &str, password: &str, boot_keyfile: &Option<String>) -> Result<()> {
+    match boot_keyfile {
+        Some(_) => write_password_pin(data_dir, password, boot_keyfile.clone()),
+        None => write_pin(
+            data_dir,
+            &AuthPin {
+                password: password.into(),
+                keyfile: None,
+            },
+        ),
+    }
+}
+
 fn write_pin_unlocked(data_dir: &str, pin: &AuthPin) -> Result<()> {
     let body = serde_json::to_string(pin).context("serializing the auth pin")?;
     write_private(data_dir, PIN_FILE, &body)
@@ -360,7 +381,7 @@ pub async fn resolver(
                 keyfile: boot.keyfile.clone(),
             };
             if read_pin(&data_dir).as_ref() != Some(&pin) {
-                match write_password_pin(&data_dir, &pin.password, pin.keyfile) {
+                match write_proven_pin(&data_dir, &pin.password, &pin.keyfile) {
                     Ok(()) => info!("credential pin written"),
                     Err(e) => {
                         error!(error = %format!("{e:#}"), "could not write the credential pin")
@@ -387,7 +408,7 @@ pub async fn resolver(
                 password: active.clone(),
                 keyfile: boot.keyfile.clone(),
             };
-            if let Err(e) = write_password_pin(&data_dir, &pin.password, pin.keyfile) {
+            if let Err(e) = write_proven_pin(&data_dir, &pin.password, &pin.keyfile) {
                 error!(error = %format!("{e:#}"), "could not update the credential pin");
             }
         } else if !drift_reported {
@@ -620,6 +641,44 @@ mod tests {
             reconverted.keyfile.as_deref(),
             Some(derive_keyfile_content("key").as_str())
         );
+    }
+
+    #[test]
+    fn the_write_back_drops_a_pinned_keyfile_only_on_a_standalone_boot() {
+        let dir =
+            std::env::temp_dir().join(format!("mongo-auth-pin-proven-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let d = dir.to_str().unwrap();
+        let member = AuthPin {
+            password: "pw".into(),
+            keyfile: Some("K==".into()),
+        };
+
+        // A reverted volume: the standalone boot resolved no keyfile, and the
+        // pin on disk must end without one.
+        write_pin(d, &member).unwrap();
+        write_proven_pin(d, "pw", &None).unwrap();
+        assert_eq!(
+            read_pin(d),
+            Some(AuthPin {
+                password: "pw".into(),
+                keyfile: None,
+            })
+        );
+
+        // A set member: a keyfile pinned by a rotation after this process
+        // booted outlives the write-back of the boot's own.
+        write_pin(d, &member).unwrap();
+        write_proven_pin(d, "new", &Some("BOOT==".into())).unwrap();
+        assert_eq!(
+            read_pin(d),
+            Some(AuthPin {
+                password: "new".into(),
+                keyfile: Some("K==".into()),
+            })
+        );
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

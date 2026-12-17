@@ -1213,6 +1213,13 @@ revert_and_reconvert() {
       || { bad "root could not reclaim primary before the revert"; return 1; }
   fi
 
+  # The revert of a set member that proved its password: its pin carries the
+  # keyfile. A root stopped before that leaves no pin at all, and the
+  # standalone boot's write-back then has no keyfile to retire.
+  wait_until 90 "root pinned its keyfile before the revert" \
+    bash -c 'docker exec mongo-1 grep -q "\"keyfile\":\"" /data/db/.railway-mongo-auth-pin' \
+    || { bad "the root never pinned a keyfile as a set member"; return 1; }
+
   # A collection created for the occasion, so it postdates the last checkpoint.
   mongo mongo-1 'db.getSiblingDB("t").revert.insertOne({_id: 9, v: "before-revert"}, {writeConcern: {w: "majority"}})' | grep -q acknowledged \
     || { bad "pre-revert write was not acknowledged"; return 1; }
