@@ -59,6 +59,13 @@ fn generate_stats_listener(config: &Config) -> String {
 listen stats
     bind :::8404 v4v6
     mode http
+    # Does the cluster have a primary? 200 while the write backend has a
+    # server up, 503 while it has none. It is the proxy's own routing
+    # decision, so it says what a client connecting through here gets.
+    # Answered before the rules below, so it needs no credential: like a
+    # data node's /health and /role, it carries a status and nothing else.
+    monitor-uri /primary
+    monitor fail if {{ nbsrv(mongo_primary_backend) lt 1 }}
     acl LOCALHOST src 127.0.0.1 ::1 ::ffff:127.0.0.1
     http-request allow if LOCALHOST
     {remote_rule}
@@ -316,5 +323,22 @@ mod tests {
 
         assert!(backend.contains("server mongo-1 mongo-1.railway.internal:27017 check port 8080"));
         assert!(backend.contains("server mongo-2 mongo-2.railway.internal:27017 check port 8080"));
+    }
+
+    /// `/primary` answers from the write backend's own server count, on the
+    /// stats port, so it can never disagree with where writes are routed. It
+    /// sits above the access rules: a probe from outside the container has
+    /// no credential.
+    #[test]
+    fn primary_route_follows_the_write_backend() {
+        let config = config_for_tests();
+        let nodes = crate::nodes::parse_nodes(&config.mongo_nodes).unwrap();
+        let conf = generate_config(&config, &nodes);
+
+        let stats = section(&conf, "listen stats");
+        let route = stats.find("monitor-uri /primary").expect("route");
+        assert!(stats.contains("monitor fail if { nbsrv(mongo_primary_backend) lt 1 }"));
+        assert!(route < stats.find("http-request").expect("access rules"));
+        assert!(conf.contains("\nbackend mongo_primary_backend\n"));
     }
 }

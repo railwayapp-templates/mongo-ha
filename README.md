@@ -307,6 +307,11 @@ Edge (`haproxy`): `MONGO_NODES` (comma-separated `host:port`), `MONGO_PORT`
 (default `27017`), `HEALTH_CHECK_PORT` (default `8080`), plus the
 `HAPROXY_*` tunables shared with the other HA edges.
 
+The same port answers `GET /primary` with 200 while the write backend has a
+server up and 503 while it has none: whether the cluster has a primary, as a
+client connecting through the edge sees it. It needs no credential and carries
+a status and nothing else.
+
 The edge's stats page (`:8404/stats`) is open on loopback — the in-container
 monitor and the healthcheck read it there — and behind HTTP Basic auth for
 every other client: `HAPROXY_STATS_USER` / `HAPROXY_STATS_PASSWORD`, defaulting
